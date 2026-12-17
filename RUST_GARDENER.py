@@ -1,13 +1,15 @@
 import math
 import random
 import sys
+import json
+from pathlib import Path
 
 import pygame
 
 W, H, FLOOR = 960, 540, 470
 LEFT, RIGHT, GRAV = 30, 930, 0.6
 MAX_HP = 10
-SLAM_IFRAMES = 30  # 0.5 seconds at 60 FPS
+SLAM_IFRAMES = 45  # 0.75 seconds at 60 FPS after landing
 INTRO, MORPH = 170, 130  # cinematic lengths in frames
 REST_CALM, REST_ANGRY = 100, 65  # pause between boss attacks, 60 = 1 second
 SOUL_TIME, SOUL_DAMAGE, SOUL_RANGE = 480, 1.5, 1.4  # 480 frames = 8 s
@@ -129,6 +131,93 @@ class SoundBank:
 
 SFX = None
 
+SAVE_FILE = Path(__file__).with_name("rust_gardener_save.json")
+ACHIEVEMENTS = {
+    "first_bloom": ("First Bloom", "Defeat your first boss."),
+    "swift_gardener": ("Swift Gardener", "Defeat a boss in under 120 seconds."),
+    "untouched": ("Untouched", "Win a boss fight without taking damage."),
+    "phase_breaker": ("Phase Breaker", "Reach the boss's second phase."),
+    "veteran": ("Greenhouse Veteran", "Defeat all three bosses at least once."),
+    "spark_keeper": ("Spark Keeper", "Fill your spark meter to 9."),
+    "no_spark": ("Plain Steel", "Defeat a boss without spending any spark."),
+    "low_hp_clear": ("Last Petal", "Defeat a boss with 2 HP or less remaining."),
+    "no_healing": ("No Second Chances", "Defeat a boss without using healing."),
+    "hard_clear": ("Hardy Gardener", "Defeat a boss in Hard Mode."),
+    "hard_no_heal": ("Unmended", "Defeat a boss in Hard Mode without healing."),
+    "hard_all_bosses": ("Thorns of Steel", "Defeat all three bosses in Hard Mode."),
+}
+
+class Progress:
+    """Persistent profile: scores, boss clears, playtime and achievements."""
+    def __init__(self):
+        self.data = {"total_wins": 0, "total_attempts": 0,
+                     "total_frames": 0, "bosses": {}, "achievements": [],
+                     "tutorial_step": 0}
+        self.load()
+
+    def load(self):
+        try:
+            saved = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict): self.data.update(saved)
+            self.data.pop("total_score", None)
+            self.data.pop("best_score", None)
+            for record in self.data.get("bosses", {}).values():
+                if isinstance(record, dict):
+                    record.pop("best_score", None)
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+
+    def save(self):
+        try:
+            temp = SAVE_FILE.with_suffix(".tmp")
+            temp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+            temp.replace(SAVE_FILE)
+        except OSError:
+            pass
+
+    def unlock(self, key):
+        if key in ACHIEVEMENTS and key not in self.data["achievements"]:
+            self.data["achievements"].append(key)
+            self.save()
+            return True
+        return False
+
+    def finish_run(self, game):
+        name = game.NAME
+        record = self.data["bosses"].setdefault(name, {"attempts": 0, "wins": 0,
+                            "best_time": None})
+        record["attempts"] += 1
+        self.data["total_attempts"] += 1
+        if game.bhp <= 0:
+            record["wins"] += 1
+            self.data["total_wins"] += 1
+            elapsed = game.fought / 60
+            if record["best_time"] is None or elapsed < record["best_time"]:
+                record["best_time"] = round(elapsed, 2)
+            # Training encounters can be completed, but never award achievements.
+            if not getattr(game, "COUNTS_FOR_ACHIEVEMENTS", True):
+                self.save()
+                return
+            self.unlock("first_bloom")
+            if elapsed < 120: self.unlock("swift_gardener")
+            if game.damage_taken == 0: self.unlock("untouched")
+            if game.phase_reached: self.unlock("phase_breaker")
+            if game.spark_spent == 0: self.unlock("no_spark")
+            if game.hp <= 2: self.unlock("low_hp_clear")
+            if not game.heal_used: self.unlock("no_healing")
+            if game.hard_mode:
+                self.unlock("hard_clear")
+                if not game.heal_used: self.unlock("hard_no_heal")
+                if all(self.data["bosses"].get(b.NAME, {}).get("hard_wins", 0) > 0 for b in BOSSES):
+                    self.unlock("hard_all_bosses")
+            if all(self.data["bosses"].get(b.NAME, {}).get("wins", 0) > 0 for b in BOSSES):
+                self.unlock("veteran")
+            if game.hard_mode:
+                record["hard_wins"] = record.get("hard_wins", 0) + 1
+                if all(self.data["bosses"].get(b.NAME, {}).get("hard_wins", 0) > 0 for b in BOSSES):
+                    self.unlock("hard_all_bosses")
+        self.save()
+
 
 def sound(name):
     if SFX is not None:
@@ -165,6 +254,7 @@ def panel(surface, rect, fill=(13, 17, 25, 220), edge=(115, 150, 145), radius=9,
 
 
 class Game:
+    COUNTS_FOR_ACHIEVEMENTS = True
     SOUND_THEME = "garden"
     NAME, OPENERS = "RUST GARDENER", ("dive", "rain")
     GROUND, LEDGE = (60, 52, 38), (110, 130, 70)
@@ -175,6 +265,9 @@ class Game:
     def __init__(self):
         self.x, self.y, self.vx, self.vy, self.face = 180.0, FLOOR, 0, 0, 1
         self.hp, self.spark, self.inv, self.ground = MAX_HP, 0, 0, True
+        self.hard_mode = False
+        self.spark_spent = 0
+        self.heal_used = False
         self.coyote = self.buffer = self.dash = self.dash_cd = 0
         self.atk = self.heal = 0
         self.air_dash, self.jumping, self.hit_done = True, False, False
@@ -188,6 +281,10 @@ class Game:
         self.rage, self.queue = 0, []
         self.goal = 500
         self.fought = 0
+        self.score = 0
+        self.damage_taken = 0
+        self.phase_reached = False
+        self.max_spark = 0
         self.intro, self.morph, self.bolts = INTRO, 0, []
         self.layer = self.corpse = None
         self.platforms = list(PLATFORMS)
@@ -222,6 +319,7 @@ class Game:
         if self.spark < amount:
             return False
         self.spark -= amount
+        self.spark_spent += amount
         self.spark_pulse = 16
         sound("spend")
         for _ in range(12):
@@ -238,6 +336,7 @@ class Game:
         """Add spark and animate energy flowing from the target to the player."""
         before = self.spark
         self.spark = min(9, self.spark + amount)
+        self.max_spark = max(self.max_spark, self.spark)
         gained = self.spark - before
         if gained:
             self.spark_pulse = 18
@@ -267,7 +366,10 @@ class Game:
     def hurt(self, dmg=1):
         if self.inv or self.over or self.morph:
             return
+        if self.hard_mode:
+            dmg *= 2
         old_hp = self.hp
+        self.damage_taken += dmg
         self.hp = max(0, self.hp - dmg)
         self.hp_pulse = 22
         self.inv, self.heal, self.dash = 70, 0, 0
@@ -288,9 +390,11 @@ class Game:
 
     def damage_boss(self, dmg):
         before = self.bhp
+        self.score += int(dmg * 10)
         self.bhp -= dmg
         if before > self.bmax / 2 >= self.bhp:  # phase 2 begins
             self.rage, self.queue = 90, list(self.OPENERS)
+            self.phase_reached = True
             sound("phase")
             self.burst(self.bx, self.by - 60, (255, 90, 60), 40)
             self.morph = MORPH
@@ -303,6 +407,7 @@ class Game:
         self.boss_trails.append([self.bx, self.by, 10])
         if self.bhp <= 0:
             self.bhp, self.over = 0, self.NAME + " FELLED"
+            self.score += 5000 + self.hp * 250
             self.morph, self.end = 0, 0
             self.calm()
             self.shots.clear()
@@ -378,6 +483,7 @@ class Game:
             self.air_dash = self.ground
         elif key == pygame.K_k and self.spark >= 9 and self.hp < MAX_HP and not self.heal:
             self.spend_spark(9)
+            self.heal_used = True
             self.heal = 90
             sound("heal")
             self.ability_fx = ["heal", 30]
@@ -489,6 +595,9 @@ class Game:
         boss = box(self.bx, self.by, 70, 96)
         if self.art == "slam" and not self.art_t and self.ground:
             self.art, self.quake = None, [self.x, self.y, 22]
+            # Keep slam invulnerability active for 0.75 seconds after landing.
+            self.inv = max(self.inv, SLAM_IFRAMES)
+            self.ability_fx = ["slam", SLAM_IFRAMES]
             self.slam_flash = 10
             self.shake = 20
             sound("slam")
@@ -749,6 +858,9 @@ class Game:
         self.bsquash *= 0.82
         self.slam_flash = max(0, self.slam_flash - 1)
         self.update_resource_fx()
+        if (self.max_spark >= 9 and PROFILE
+                and self.COUNTS_FOR_ACHIEVEMENTS):
+            PROFILE.unlock("spark_keeper")
         if self.ability_fx:
             self.ability_fx[1] -= 1
             if self.ability_fx[1] <= 0:
@@ -857,6 +969,7 @@ class Game:
             pygame.draw.line(img, (245, 255, 255), blade_start, blade_end, 3)
         else:
             pygame.draw.line(img, (220, 230, 240), (42, 46 - bob), (66, 55 - bob), 3)
+        # Original fox adventurer design restored; scarf and base outfit remain unchanged.
         sx, sy = 1 + self.squash * 0.035, 1 - self.squash * 0.035
         img = pygame.transform.scale(img, (int(80 * sx), int(80 * sy)))
         if self.face < 0:
@@ -911,7 +1024,7 @@ class Game:
             pygame.draw.circle(s, color, (int(x), int(y)), radius)
             if life > 12:
                 pygame.draw.circle(s, (235, 250, 255), (int(x), int(y)), max(1, radius // 2))
-        # Slam has a clear protective shell during its 0.5-second i-frame window.
+        # Slam has a clear protective shell during the dive and 0.75-second landing window.
         if self.art == "slam" or (self.inv and self.ability_fx and self.ability_fx[0] == "slam"):
             pulse = 2 * math.sin(self.t * 0.5)
             pygame.draw.ellipse(s, (255, 195, 105),
@@ -983,30 +1096,97 @@ class Game:
             pygame.draw.ellipse(s, (255, 245, 190), (x - w / 3, y - w / 15, 2 * w / 3, 2 * w / 15), 2)
 
     def draw_boss(self, s, font):
-        img = pygame.Surface((220, 200), pygame.SRCALPHA)  # faces right, feet at y=170
+        """Rust Gardener: ancient ironwood warden with a living, overgrown core."""
+        img = pygame.Surface((220, 200), pygame.SRCALPHA)
         tell = self.state == "tell"
         lunging = self.state == "act" and self.move == "lunge"
         total = 28 if self.bhp <= self.bmax / 2 else 42
         wind = max(0, min(1, 1 - self.timer / total)) if tell else 0
         bob = math.sin(self.t * 0.06) * 3 + wind * 12
-        color = (190, 80, 60) if self.bhp <= self.bmax / 2 else (145, 100, 75)
+        phase_two = self.bhp <= self.bmax / 2
+        armor = (92, 54, 43) if not phase_two else (105, 42, 35)
+        metal = (157, 111, 70) if not phase_two else (195, 86, 54)
+        leaf = (91, 145, 63) if not phase_two else (155, 83, 48)
+        glow_color = (255, 205, 88) if not phase_two else (255, 93, 48)
         if tell and self.timer % 8 < 4:
-            color = (220, 165, 115)
+            glow_color = (255, 245, 190)
+
+        # Rooted legs, bark shins and heavy ironwood feet.
         for side in (-1, 1):
-            step = math.sin(self.t * 0.6) * 14 * side if lunging or self.state in ("step", "rest") and not self.over or (self.state == "act" and self.move == "rain") else 0
-            pygame.draw.line(img, (80, 60, 50), (110 + side * 20, 140 + bob), (110 + side * 28 + step, 168), 12)
-        pygame.draw.rect(img, color, (75, 80 + bob, 70, 76), border_radius=20)
-        pygame.draw.circle(img, (90, 130, 70), (110, int(72 + bob * 1.4)), 24)
-        for i in range(3):  # leaves
-            tip = (84 + i * 18 + math.sin(self.t * 0.1 + i) * 5, 34 + bob * 1.4)
-            pygame.draw.line(img, (120, 170, 80), (96 + i * 12, 56 + bob * 1.4), tip, 6)
-        pygame.draw.circle(img, (255, 220, 80), (120, int(70 + bob * 1.4)), 5 + int(wind * 3))
-        hand = (135 - wind * 45 + (25 if lunging else 0), 115 + bob - wind * 30)
-        gape = 8 + wind * 24 if not lunging else abs(math.sin(self.t * 0.7)) * 26
-        for d in (-1, 1):
-            end = (hand[0] + 58, hand[1] + d * gape)
-            pygame.draw.line(img, (200, 205, 215), (hand[0] - 12, hand[1] - d * 8), end, 7)
-        pygame.draw.circle(img, (90, 70, 60), (int(hand[0]), int(hand[1])), 8)
+            step = math.sin(self.t * 0.6) * 10 * side if lunging or self.state in ("step", "rest") and not self.over else 0
+            hip = (110 + side * 22, 139 + bob)
+            ankle = (110 + side * 29 + step, 169)
+            pygame.draw.line(img, (55, 42, 34), hip, ankle, 19)
+            pygame.draw.line(img, (119, 76, 48), hip, ankle, 12)
+            pygame.draw.line(img, metal, (hip[0], hip[1] + 8), (ankle[0], ankle[1] - 5), 3)
+            pygame.draw.ellipse(img, (65, 47, 37), (ankle[0] - 17, 160, 37, 13))
+            pygame.draw.line(img, (145, 105, 65), (ankle[0] - 10, 164), (ankle[0] + 12, 164), 2)
+
+        # Broad trunk torso with layered bark plates and a riveted chest harness.
+        pygame.draw.polygon(img, (48, 37, 31), [(73, 75+bob), (147, 75+bob),
+                           (160, 133+bob), (140, 153+bob), (80, 153+bob), (60, 132+bob)])
+        pygame.draw.polygon(img, armor, [(78, 78+bob), (142, 78+bob),
+                           (151, 128+bob), (135, 145+bob), (84, 145+bob), (68, 128+bob)])
+        for i in range(4):
+            yy = 91 + i * 12 + bob
+            pygame.draw.arc(img, (181, 125, 76), (78, yy-5, 64, 17), 0.1, math.pi-0.1, 3)
+        pygame.draw.polygon(img, metal, [(76, 91+bob), (91, 84+bob), (87, 137+bob), (72, 128+bob)])
+        pygame.draw.polygon(img, (75, 48, 38), [(145, 91+bob), (154, 124+bob), (139, 140+bob), (135, 88+bob)])
+        for x in (82, 138):
+            for yy in (100, 126):
+                pygame.draw.circle(img, (231, 185, 105), (x, int(yy+bob)), 3)
+
+        # Molten heart held behind a cage of roots and old brass.
+        core = (110, int(112+bob))
+        glow(img, core, glow_color, 17 + int(wind*5), 110)
+        pygame.draw.circle(img, (40, 28, 25), core, 15)
+        pygame.draw.circle(img, glow_color, core, 10 + int(2*math.sin(self.t*.18)))
+        pygame.draw.circle(img, (255, 242, 174), core, 4)
+        pygame.draw.arc(img, metal, (91, 92+bob, 38, 39), 0.2, 2.8, 4)
+        pygame.draw.arc(img, metal, (91, 92+bob, 38, 39), 3.4, 6.0, 4)
+
+        # Branch shoulders and long root arms, with thorn-like fingers.
+        for side in (-1, 1):
+            shoulder = (78 if side < 0 else 142, 91+bob)
+            elbow = (54 if side < 0 else 166, 111+bob - wind*8)
+            hand = (35 if side < 0 else 185, 130+bob - wind*18)
+            pygame.draw.line(img, (57, 40, 32), shoulder, elbow, 17)
+            pygame.draw.line(img, (132, 83, 49), shoulder, elbow, 10)
+            pygame.draw.line(img, metal, (shoulder[0], shoulder[1]+3), (elbow[0], elbow[1]-3), 3)
+            pygame.draw.line(img, (65, 44, 34), elbow, hand, 12)
+            pygame.draw.line(img, (151, 91, 52), elbow, hand, 7)
+            for k in (-1, 0, 1):
+                pygame.draw.line(img, leaf, hand, (hand[0] + side*10, hand[1] + k*9), 3)
+            pygame.draw.circle(img, (195, 139, 77), (int(elbow[0]), int(elbow[1])), 8)
+
+        # Crown of twisted branches, leaves and rusted crown bands.
+        pygame.draw.circle(img, (56, 43, 32), (110, int(66+bob)), 29)
+        pygame.draw.circle(img, (121, 78, 47), (110, int(65+bob)), 23)
+        pygame.draw.arc(img, metal, (85, 47+bob, 50, 38), 0.1, math.pi-0.1, 4)
+        for i, dx in enumerate((-23, -11, 2, 16, 27)):
+            base = (110 + dx//2, 49+bob)
+            tip = (110 + dx, 18 + (abs(dx)//5) + bob)
+            pygame.draw.line(img, (73, 105, 49), base, tip, 5)
+            pygame.draw.ellipse(img, leaf, (tip[0]-8, tip[1]-5, 16, 9))
+            pygame.draw.line(img, (178, 194, 105), tip, (tip[0]+3, tip[1]-2), 1)
+        # Face: two ember eyes, a carved wooden brow and a small iron jaw.
+        for side in (-1, 1):
+            ex = 110 + side*10
+            pygame.draw.line(img, (48, 34, 29), (ex-5, 62+bob), (ex+5, 59+bob), 4)
+            pygame.draw.circle(img, glow_color, (ex, int(69+bob)), 4)
+            pygame.draw.circle(img, (255, 244, 195), (ex, int(69+bob)), 1)
+        pygame.draw.polygon(img, (53, 39, 31), [(101, 78+bob), (119, 78+bob), (110, 87+bob)])
+        pygame.draw.line(img, metal, (101, 84+bob), (119, 84+bob), 3)
+
+        # Phase two adds a crown flare and drifting ember motes.
+        if phase_two:
+            for i in range(7):
+                a = self.t * .07 + i * math.tau / 7
+                px = 110 + math.cos(a) * 91
+                py = 104 + bob + math.sin(a) * 48
+                pygame.draw.circle(img, (255, 105, 55), (int(px), int(py)), 2 + (i % 2))
+            pygame.draw.circle(img, (255, 95, 45), (110, int(111+bob)), 20, 2)
+
         squash = self.bsquash + wind * 3
         if self.state == "act" and self.move == "leap" and self.by < FLOOR:
             squash = -min(8, abs(self.bvy) * 0.7)
@@ -1014,7 +1194,7 @@ class Game:
         img = pygame.transform.scale(img, (int(220 * sx), int(200 * sy)))
         if self.bface < 0:
             img = pygame.transform.flip(img, True, False)
-        angle = (wind * 10 - (14 if lunging else 0)) * self.bface
+        angle = (wind * 7 - (12 if lunging else 0)) * self.bface
         if self.bhp <= 0:
             angle = min(80, max(0, self.end - 45) * 3) * self.bface
         img = pygame.transform.rotate(img, angle)
@@ -1298,6 +1478,11 @@ class Game:
                                  (r.right-2, r.y+2), 1)
                 if pulse:
                     pygame.draw.rect(s, (180, 245, 255), r.inflate(2, 2), 1, border_radius=3)
+        time_text = font.render(f"TIME {self.fought // 3600:02d}:{(self.fought // 60) % 60:02d}", True, (222, 213, 174))
+        s.blit(time_text, (218, 20))
+        if self.hard_mode:
+            hard_text = font.render("HARD MODE  x2 DAMAGE", True, (255, 130, 110))
+            s.blit(hard_text, (218, 43))
         if self.soul:
             pygame.draw.rect(s, (39, 27, 58), (23, 81, 164, 4), border_radius=2)
             pygame.draw.rect(s, (183, 130, 255), (23, 81, 164 * self.soul / SOUL_TIME, 4), border_radius=2)
@@ -1479,20 +1664,48 @@ class Moth(Duelist):
         self.bolts = [b for b in self.bolts if b[1] > 0]
 
     def draw_boss(self, s, font):
+        # Storm Moth: layered wings, luminous markings and a segmented body.
         for x, t in [] if self.over else self.bolts:
             if t <= 12:
                 pts = [(x + (0 if i % 2 else random.randint(-14, 14)), i * FLOOR / 8) for i in range(9)]
                 pygame.draw.lines(s, (255, 250, 150), False, pts, 14)
+                pygame.draw.lines(s, (255, 255, 225), False, pts, 3)
             elif t % 8 < 5:
                 pygame.draw.line(s, (130, 120, 190), (x, 0), (x, FLOOR), 2)
-        x, y = self.bx, self.by - 50
+        x, y = int(self.bx), int(self.by - 50)
         flap = math.sin(self.t * (0.6 if self.state == "act" else 0.25)) * 28
+        phase_glow = self.bhp <= self.bmax / 2
+        wing = self.tint((130, 105, 205))
+        edge = (225, 215, 255) if not phase_glow else (255, 145, 220)
+        # Four distinct wing lobes with inner panels and vein lines.
         for d in (-1, 1):
-            pygame.draw.polygon(s, self.tint((120, 100, 200)),
-                                [(x, y - 8), (x + d * 80, y - 30 - flap), (x + d * 55, y + 28 - flap / 3)])
-            pygame.draw.line(s, (220, 210, 255), (x + d * 6, y - 30), (x + d * 24, y - 58), 3)
-            pygame.draw.circle(s, (255, 230, 90), (int(x + d * 8), int(y - 26)), 5)
-        pygame.draw.ellipse(s, self.tint((80, 70, 130)), (x - 20, y - 30, 40, 76))
+            top = (x + d * 8, y - 24)
+            outer = (x + d * 88, y - 45 - flap)
+            lower = (x + d * 66, y + 38 - flap / 3)
+            pygame.draw.polygon(s, (55, 42, 100), [top, outer, lower, (x + d * 8, y + 8)])
+            pygame.draw.polygon(s, wing, [top, (x + d * 68, y - 35 - flap), lower, (x + d * 12, y + 2)])
+            pygame.draw.polygon(s, edge, [top, outer, lower], 3)
+            pygame.draw.line(s, (245, 225, 255), top, (x + d * 60, y - 2 - flap / 2), 2)
+            pygame.draw.line(s, (205, 185, 245), (x + d * 22, y - 8), lower, 2)
+            pygame.draw.circle(s, (255, 225, 120), (x + d * 55, int(y - 18 - flap / 2)), 7)
+            pygame.draw.circle(s, (255, 245, 190), (x + d * 55, int(y - 18 - flap / 2)), 3)
+        # Fuzzy thorax, abdomen plates, head and antennae.
+        pygame.draw.ellipse(s, (45, 35, 80), (x - 19, y - 28, 38, 78))
+        pygame.draw.ellipse(s, self.tint((100, 75, 145)), (x - 15, y - 32, 30, 70))
+        for i in range(4):
+            yy = y - 5 + i * 13
+            pygame.draw.arc(s, (190, 165, 225), (x - 12, yy - 7, 24, 15), 0, math.pi, 2)
+        pygame.draw.circle(s, self.tint((175, 145, 205)), (x, y - 38), 17)
+        pygame.draw.circle(s, (255, 230, 110), (x + self.bface * 7, y - 40), 5)
+        pygame.draw.circle(s, (255, 255, 225), (x + self.bface * 8, y - 41), 2)
+        for d in (-1, 1):
+            pygame.draw.lines(s, (225, 215, 255), False,
+                              [(x + d * 5, y - 51), (x + d * 17, y - 66),
+                               (x + d * 25, y - 70 + math.sin(self.t * .08 + d) * 3)], 2)
+        # Glowing abdomen core pulses harder in phase two.
+        core_r = 7 + int(2 * math.sin(self.t * .18)) + (3 if phase_glow else 0)
+        glow(s, (x, y + 3), (180, 125, 255) if not phase_glow else (255, 90, 190), 18, 85)
+        pygame.draw.circle(s, (245, 220, 255), (x, y + 3), core_r)
         self.label(s, font)
 
 
@@ -1587,23 +1800,70 @@ class Colossus(Duelist):
     def draw_boss(self, s, font):
         if self.state == "act" and self.move == "magma" and not self.over:
             if self.timer <= 50:
-                for x in range(0, W, 24):
-                    h = 16 + math.sin(self.t * 0.4 + x) * 9
-                    pygame.draw.polygon(s, (255, 120, 40), [(x, FLOOR), (x + 12, FLOOR - h), (x + 24, FLOOR)])
+                for x0 in range(0, W, 24):
+                    h = 16 + math.sin(self.t * 0.4 + x0) * 9
+                    pygame.draw.polygon(s, (255, 120, 40), [(x0, FLOOR), (x0 + 12, FLOOR - h), (x0 + 24, FLOOR)])
+                    pygame.draw.line(s, (255, 220, 90), (x0 + 12, FLOOR - h), (x0 + 12, FLOOR - 2), 2)
             elif self.timer % 10 < 6:
                 pygame.draw.rect(s, (255, 70, 40), (0, FLOOR - 4, W, 6))
-        x, y = self.bx, self.by
+        x, y = int(self.bx), int(self.by)
         walk = math.sin(self.t * 0.5) * 8 if (self.state == "act" and self.move == "charge") or (self.state == "rest" and not self.over) else 0
         bob = math.sin(self.t * 0.07) * 3
+        phase_two = self.bhp <= self.bmax / 2
+        armor = self.tint((105, 78, 76))
+        armor_light = self.tint((155, 105, 86))
+        dark = (48, 35, 38)
+        ember = (255, 115, 35) if not phase_two else (255, 65, 25)
+        # Heavy legs with layered greaves and glowing joints.
         for d in (-1, 1):
-            pygame.draw.rect(s, (90, 70, 70), box(x + d * 22 + walk * d, y, 22, 34))
-            arm = (x + d * 54, y - 36 + bob - (30 if self.state == "tell" else 0))
-            pygame.draw.line(s, (120, 90, 85), (x + d * 30, y - 74 + bob), arm, 16)
-            pygame.draw.circle(s, self.tint((150, 100, 80)), (int(arm[0]), int(arm[1])), 18)
-        pygame.draw.rect(s, self.tint((110, 80, 80)), box(x, y - 28 + bob, 84, 72), border_radius=12)
-        pygame.draw.circle(s, (255, 140, 40), (int(x), int(y - 64 + bob)), int(14 + math.sin(self.t * 0.2) * 4))
-        pygame.draw.rect(s, self.tint((130, 95, 90)), box(x, y - 96 + bob, 40, 28), border_radius=6)
-        pygame.draw.circle(s, (255, 220, 80), (int(x + self.bface * 9), int(y - 110 + bob)), 5)
+            lx = x + d * 23 + int(walk * d)
+            pygame.draw.rect(s, dark, (lx - 13, y - 36, 26, 38), border_radius=5)
+            pygame.draw.rect(s, armor, (lx - 11, y - 34, 22, 31), border_radius=4)
+            pygame.draw.line(s, armor_light, (lx - 8, y - 28), (lx + 7, y - 28), 3)
+            pygame.draw.rect(s, (75, 49, 43), (lx - 16, y - 7, 32, 9), border_radius=3)
+            pygame.draw.circle(s, ember, (lx, y - 38), 4)
+        # Broad torso and overlapping chest plates.
+        body_rect = pygame.Rect(x - 48, int(y - 112 + bob), 96, 82)
+        pygame.draw.rect(s, dark, body_rect.inflate(8, 6), border_radius=13)
+        pygame.draw.rect(s, armor, body_rect, border_radius=12)
+        pygame.draw.polygon(s, armor_light, [(x - 42, y - 105 + bob), (x, y - 116 + bob), (x + 42, y - 105 + bob), (x + 31, y - 75 + bob), (x, y - 65 + bob), (x - 31, y - 75 + bob)])
+        pygame.draw.polygon(s, (75, 48, 45), [(x - 29, y - 96 + bob), (x, y - 104 + bob), (x + 29, y - 96 + bob), (x + 21, y - 77 + bob), (x, y - 70 + bob), (x - 21, y - 77 + bob)])
+        # Molten cracks radiate from the heart.
+        pygame.draw.line(s, ember, (x - 18, y - 95 + bob), (x - 7, y - 82 + bob), 3)
+        pygame.draw.line(s, (255, 210, 90), (x - 7, y - 82 + bob), (x + 4, y - 92 + bob), 2)
+        pygame.draw.line(s, ember, (x + 4, y - 92 + bob), (x + 18, y - 78 + bob), 3)
+        core = 11 + int(3 * math.sin(self.t * .18)) + (4 if phase_two else 0)
+        glow(s, (x, int(y - 87 + bob)), ember, 27, 115)
+        pygame.draw.circle(s, (255, 225, 125), (x, int(y - 87 + bob)), core)
+        pygame.draw.circle(s, (255, 250, 210), (x, int(y - 87 + bob)), max(3, core // 2))
+        # Massive arms, shoulder pauldrons and fists; tell pose raises the arms.
+        raise_amt = 28 if self.state == "tell" else (18 if self.state == "act" and self.move in ("stomp", "magma") else 0)
+        for d in (-1, 1):
+            shoulder = (x + d * 48, int(y - 91 + bob))
+            elbow = (x + d * 66, int(y - 61 - raise_amt + bob))
+            fist = (x + d * 68, int(y - 37 - raise_amt + bob))
+            pygame.draw.line(s, dark, shoulder, elbow, 25)
+            pygame.draw.line(s, armor_light, shoulder, elbow, 18)
+            pygame.draw.circle(s, armor, elbow, 15)
+            pygame.draw.circle(s, dark, fist, 17)
+            pygame.draw.circle(s, armor, fist, 14)
+            pygame.draw.line(s, ember, (fist[0] - 7, fist[1] - 4), (fist[0] + 7, fist[1] + 4), 3)
+            pygame.draw.polygon(s, armor_light, [(shoulder[0] - 17, shoulder[1] - 8), (shoulder[0], shoulder[1] - 25), (shoulder[0] + d * 20, shoulder[1] - 4), (shoulder[0] + d * 8, shoulder[1] + 13)])
+        # Squared helmet, brow ridge, horns and bright furnace eyes.
+        head_y = int(y - 139 + bob)
+        pygame.draw.polygon(s, dark, [(x - 28, head_y + 12), (x - 23, head_y - 15), (x, head_y - 27), (x + 23, head_y - 15), (x + 28, head_y + 12), (x + 17, head_y + 31), (x - 17, head_y + 31)])
+        pygame.draw.polygon(s, armor_light, [(x - 22, head_y + 10), (x - 18, head_y - 12), (x, head_y - 21), (x + 18, head_y - 12), (x + 22, head_y + 10), (x + 13, head_y + 24), (x - 13, head_y + 24)])
+        for d in (-1, 1):
+            pygame.draw.polygon(s, (75, 45, 40), [(x + d * 16, head_y - 10), (x + d * 39, head_y - 32), (x + d * 31, head_y + 1)])
+            pygame.draw.line(s, (210, 125, 75), (x + d * 17, head_y - 9), (x + d * 34, head_y - 27), 4)
+            pygame.draw.line(s, (255, 225, 120), (x + d * 7, head_y + 1), (x + d * 17, head_y + 1), 5)
+        pygame.draw.rect(s, (50, 35, 36), (x - 10, head_y + 12, 20, 8), border_radius=3)
+        pygame.draw.line(s, (255, 150, 65), (x - 6, head_y + 16), (x + 6, head_y + 16), 2)
+        # Phase two adds glowing fissures and a hotter crown.
+        if phase_two:
+            for d in (-1, 1):
+                pygame.draw.line(s, (255, 75, 25), (x + d * 23, head_y - 7), (x + d * 31, head_y - 21), 3)
+            glow(s, (x, head_y - 17), (255, 65, 20), 48, 70)
         self.label(s, font)
 
 
@@ -1612,7 +1872,83 @@ CARDS = [pygame.Rect(75 + i * 280, 150, 250, 280) for i in range(3)]
 PREVIEWS = [boss() for boss in BOSSES]  # only used to draw the portraits
 
 
-def draw_menu(s, font, big, choice):
+
+def draw_achievement_panel(s, font):
+    """Draw a compact, two-column achievement journal without overlapping text."""
+    veil = pygame.Surface((W, H), pygame.SRCALPHA)
+    veil.fill((3, 8, 13, 205))
+    s.blit(veil, (0, 0))
+
+    card = pygame.Rect(65, 28, 830, 484)
+    panel(s, card, fill=(9, 18, 25, 250), edge=(143, 176, 133), radius=16, width=3)
+
+    title_font = pygame.font.Font(None, 34)
+    name_font = pygame.font.Font(None, 23)
+    detail_font = pygame.font.Font(None, 18)
+    small_font = pygame.font.Font(None, 19)
+
+    heading = title_font.render("ACHIEVEMENT JOURNAL", True, (255, 225, 155))
+    s.blit(heading, heading.get_rect(center=(W // 2, 66)))
+
+    unlocked = set(PROFILE.data["achievements"]) if PROFILE is not None else set()
+    total = len(ACHIEVEMENTS)
+    count = sum(1 for key in ACHIEVEMENTS if key in unlocked)
+    progress = small_font.render(f"UNLOCKED  {count} / {total}", True, (170, 204, 180))
+    s.blit(progress, progress.get_rect(center=(W // 2, 101)))
+
+    entries = list(ACHIEVEMENTS.items())
+    columns = 3
+    rows = (len(entries) + columns - 1) // columns
+    card_width = 258
+    col_gap = 17
+    start_x = (W - (columns * card_width + (columns - 1) * col_gap)) // 2
+    start_y = 128
+    row_step = 82
+    entry_height = 72
+
+    def wrap_text(text, text_font, max_width):
+        words = text.split()
+        lines = []
+        current = ""
+        for word in words:
+            candidate = word if not current else current + " " + word
+            if text_font.size(candidate)[0] <= max_width:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines[:2]
+
+    for idx, (key, (achievement_title, desc)) in enumerate(entries):
+        row = idx // columns
+        col = idx % columns
+        x = start_x + col * (card_width + col_gap)
+        y = start_y + row * row_step
+        is_unlocked = key in unlocked
+
+        entry_rect = pygame.Rect(x, y, card_width, entry_height)
+        fill = (19, 39, 34, 245) if is_unlocked else (16, 25, 31, 235)
+        edge = (91, 151, 112) if is_unlocked else (55, 75, 79)
+        panel(s, entry_rect, fill=fill, edge=edge, radius=9, width=2)
+
+        status = "UNLOCKED" if is_unlocked else "LOCKED"
+        status_color = (155, 230, 175) if is_unlocked else (125, 139, 145)
+        name = name_font.render(f"{status}  |  {achievement_title}", True, status_color)
+        s.blit(name, (x + 13, y + 10))
+
+        detail_color = (174, 190, 181) if is_unlocked else (112, 126, 130)
+        for line_no, line in enumerate(wrap_text(desc, detail_font, card_width - 24)):
+            detail = detail_font.render(line, True, detail_color)
+            s.blit(detail, (x + 12, y + 39 + line_no * 15))
+
+    close = small_font.render("G  /  ESC  TO CLOSE", True, (201, 210, 195))
+    s.blit(close, close.get_rect(center=(W // 2, 488)))
+
+
+def draw_menu(s, font, big, choice, show_achievements=False, hard_mode=False):
     tick = pygame.time.get_ticks() / 1000.0
     s.fill((12, 19, 27))
     # Layered dusk sky and distant greenhouse ribs.
@@ -1667,7 +2003,17 @@ def draw_menu(s, font, big, choice):
         s.blit(label, label.get_rect(center=(r.centerx, r.y + 225)))
         sub = font.render(desc, True, (157, 174, 166))
         s.blit(sub, sub.get_rect(center=(r.centerx, r.y + 252)))
-    footer = "1 / 2 / 3 or click to fight     A/D + ENTER     T tutorial     B practice boss"
+    mode_label = "HARD MODE: ON  |  H TOGGLE" if hard_mode else "HARD MODE: OFF  |  H TOGGLE"
+    mode_color = (255, 135, 115) if hard_mode else (170, 198, 177)
+    mode_img = font.render(mode_label, True, mode_color)
+    s.blit(mode_img, mode_img.get_rect(center=(W // 2, 438)))
+    if PROFILE is not None:
+        d = PROFILE.data
+        summary = font.render(f"BOSS WINS {d['total_wins']}   ATTEMPTS {d['total_attempts']}", True, (221, 213, 177))
+        s.blit(summary, summary.get_rect(center=(W // 2, 455)))
+    if show_achievements and PROFILE is not None:
+        draw_achievement_panel(s, font)
+    footer = "1 / 2 / 3 or click to fight     A/D + ENTER     T tutorial     B practice     G achievements"
     foot = font.render(footer, True, (169, 187, 174))
     panel(s, pygame.Rect((W-foot.get_width())//2 - 18, 467, foot.get_width()+36, 34),
           fill=(8, 14, 20, 205), edge=(68, 104, 91), radius=8, width=1)
@@ -1676,6 +2022,7 @@ def draw_menu(s, font, big, choice):
 
 class Tutorial(Game):
     """Practice room: a dummy that never fights back and one lesson at a time."""
+    COUNTS_FOR_ACHIEVEMENTS = False
     NAME = "TRAINING DUMMY"
     LESSONS = (
         ("Move with A and D", lambda g: g.walked > 250),
@@ -1749,18 +2096,34 @@ class Tutorial(Game):
             s.blit(img, img.get_rect(center=(W // 2, y)))
 
     def draw_boss(self, s, font):
-        x, y = self.bx, self.by
-        lean = math.sin(self.t * 0.10) * 2
-        pygame.draw.line(s, (110, 80, 55), (x, y), (x + lean, y - 70), 10)
-        pygame.draw.line(s, (110, 80, 55), (x - 34 + lean, y - 62), (x + 34 + lean, y - 62), 8)
-        body = (190, 155, 100)
-        pygame.draw.rect(s, body, box(x + lean, y - 28, 44, 52), border_radius=14)
-        pygame.draw.circle(s, body, (int(x + lean), int(y - 96)), 18)
-        for r in (14, 7):
-            pygame.draw.circle(s, (180, 70, 60), (int(x + lean), int(y - 54)), r, 3)
+        x, y = int(self.bx), int(self.by)
+        bob = math.sin(self.t * .10) * 2
+        # Carved wooden practice post, weighted base and straw fringe.
+        pygame.draw.ellipse(s, (20, 28, 30), (x-42, y-8, 84, 17))
+        pygame.draw.rect(s, (91, 58, 39), (x-29, y-15, 58, 17), border_radius=5)
+        pygame.draw.rect(s, (145, 102, 61), (x-5, y-118+bob, 10, 105), border_radius=4)
+        pygame.draw.line(s, (202, 157, 94), (x-2, y-110+bob), (x-2, y-20), 2)
+        pygame.draw.line(s, (62, 48, 39), (x-35, y-91+bob), (x+35, y-91+bob), 10)
+        pygame.draw.line(s, (181, 132, 77), (x-34, y-95+bob), (x+34, y-95+bob), 3)
+        # Straw bundles at the shoulders and crown.
+        for side in (-1, 1):
+            for k in range(4):
+                sx, sy = x + side*(25+k*2), int(y-103+bob+k*5)
+                pygame.draw.line(s, (207, 177, 105), (sx, sy), (sx+side*13, sy-8+k*3), 2)
+        pygame.draw.circle(s, (177, 133, 81), (x, int(y-122+bob)), 19)
+        pygame.draw.circle(s, (220, 185, 124), (x, int(y-122+bob)), 15, 2)
+        # Painted target rings and friendly stitched face.
+        for r in (13, 8, 3):
+            pygame.draw.circle(s, (174, 68, 58), (x, int(y-72+bob)), r, 2)
+        pygame.draw.circle(s, (35, 31, 29), (x-6, int(y-126+bob)), 2)
+        pygame.draw.circle(s, (35, 31, 29), (x+6, int(y-126+bob)), 2)
+        pygame.draw.arc(s, (75, 49, 37), (x-6, int(y-123+bob), 12, 8), 0, math.pi, 2)
+        pygame.draw.line(s, (122, 85, 52), (x-21, y-15), (x-28, y), 4)
+        pygame.draw.line(s, (122, 85, 52), (x+21, y-15), (x+28, y), 4)
 
 
 class Mentor(Duelist):
+    COUNTS_FOR_ACHIEVEMENTS = False
     SOUND_THEME = "forge"
     """A slow practice boss that explains each boss mechanic as it happens."""
     NAME, HP, OPENERS = "THE OLD MENTOR", 1000, ("bell",)
@@ -1883,15 +2246,43 @@ class Mentor(Duelist):
             pygame.draw.ellipse(s, (255, 175, 200), (x, y, 8, 5))
 
     def draw_boss(self, s, font):
-        x, y = self.bx, self.by
-        bob = math.sin(self.t * 0.07) * 3
-        pygame.draw.polygon(s, self.tint((90, 120, 150)), [(x - 34, y), (x, y - 92 + bob), (x + 34, y)])
-        pygame.draw.circle(s, self.tint((225, 215, 195)), (int(x), int(y - 88 + bob)), 18)
-        pygame.draw.circle(s, (30, 30, 40), (int(x + self.bface * 7), int(y - 90 + bob)), 3)
-        pygame.draw.polygon(s, (60, 80, 110), [(x - 30, y - 100 + bob), (x, y - 128 + bob), (x + 30, y - 100 + bob)])
-        staff = x + self.bface * 38
-        pygame.draw.line(s, (140, 100, 70), (staff, y), (staff, y - 100 + bob), 6)
-        pygame.draw.circle(s, (255, 220, 120), (int(staff), int(y - 106 + bob)), 9)
+        x, y = int(self.bx), int(self.by)
+        bob = math.sin(self.t * .07) * 3
+        robe = self.tint((78, 91, 119))
+        trim = self.tint((190, 151, 91))
+        # Ground shadow and layered travelling robes.
+        pygame.draw.ellipse(s, (16, 18, 28), (x-48, y-7, 96, 16))
+        pygame.draw.polygon(s, (43, 48, 69), [(x-39,y-4),(x-28,y-78+bob),
+                            (x,y-99+bob),(x+29,y-78+bob),(x+42,y-4)])
+        pygame.draw.polygon(s, robe, [(x-31,y-8),(x-23,y-76+bob),
+                            (x,y-91+bob),(x+25,y-76+bob),(x+34,y-8)])
+        pygame.draw.polygon(s, trim, [(x-31,y-8),(x-22,y-19),(x,y-12),(x+25,y-20),(x+34,y-8)])
+        pygame.draw.line(s, (224, 197, 135), (x-18,y-72+bob), (x+3,y-14), 3)
+        pygame.draw.line(s, (224, 197, 135), (x+18,y-72+bob), (x-3,y-14), 3)
+        # Sleeves, hands and layered cuffs.
+        pygame.draw.polygon(s, robe, [(x-22,y-73+bob),(x-48,y-52+bob),(x-37,y-34),(x-12,y-57+bob)])
+        pygame.draw.polygon(s, robe, [(x+22,y-73+bob),(x+48,y-52+bob),(x+37,y-34),(x+12,y-57+bob)])
+        pygame.draw.circle(s, (198, 164, 132), (x-37,y-33), 7)
+        pygame.draw.circle(s, (198, 164, 132), (x+37,y-33), 7)
+        pygame.draw.line(s, trim, (x-40,y-43), (x-31,y-35), 3)
+        pygame.draw.line(s, trim, (x+40,y-43), (x+31,y-35), 3)
+        # Face, long silver beard and broad travel hat.
+        pygame.draw.ellipse(s, (183, 143, 112), (x-17,int(y-119+bob),34,37))
+        pygame.draw.ellipse(s, (225, 215, 190), (x-13,int(y-92+bob),26,37))
+        pygame.draw.polygon(s, (215, 213, 196), [(x-13,y-87+bob),(x,y-61+bob),(x+13,y-87+bob),(x+7,y-101+bob),(x-7,y-101+bob)])
+        pygame.draw.circle(s, (34, 34, 43), (x+self.bface*7,int(y-105+bob)), 3)
+        pygame.draw.line(s, (105, 73, 57), (x-7,y-96+bob), (x+7,y-96+bob), 2)
+        pygame.draw.ellipse(s, (48, 53, 73), (x-32,int(y-133+bob),64,19))
+        pygame.draw.ellipse(s, (75, 83, 111), (x-20,int(y-149+bob),40,24))
+        pygame.draw.arc(s, trim, (x-32,int(y-136+bob),64,17), 0, math.pi, 2)
+        # Amulet and staff with a softly pulsing crystal.
+        pygame.draw.circle(s, trim, (x,int(y-69+bob)), 7)
+        pygame.draw.polygon(s, (130, 220, 220), [(x,y-77+bob),(x+5,y-69+bob),(x,y-61+bob),(x-5,y-69+bob)])
+        staff = x + self.bface * 53
+        pygame.draw.line(s, (89, 58, 39), (staff, y), (staff, y-112+bob), 7)
+        pygame.draw.line(s, (177, 128, 75), (staff-1,y-8), (staff-1,y-102+bob), 2)
+        pygame.draw.circle(s, (222, 174, 89), (staff,int(y-117+bob)), 12)
+        pygame.draw.circle(s, (139, 235, 224), (staff,int(y-117+bob)), 7)
         self.label(s, font)
 
     def draw(self, s, font, big):
@@ -1915,6 +2306,7 @@ class Mentor(Duelist):
 
 
 PAUSE_BUTTON = pygame.Rect(912, 40, 34, 30)
+PROFILE = None
 
 
 def main():
@@ -1931,22 +2323,45 @@ def main():
         SFX = SoundBank()
     except pygame.error:
         SFX = None
+
     screen = pygame.display.set_mode((W, H), pygame.SCALED)
     pygame.display.set_caption("Rust Gardener")
     canvas = pygame.Surface((W, H))
     clock = pygame.time.Clock()
     font, big = pygame.font.Font(None, 24), pygame.font.Font(None, 72)
+    global PROFILE
+    PROFILE = Progress()
     game, paused, choice = Tutorial(), False, 0
+    show_achievements = False
+    hard_mode = False
+    saved_end = set()
+    save_tick = 0
     set_ambience(game.SOUND_THEME)
     while True:
         keys = pygame.key.get_pressed()
         for e in pygame.event.get():
-            if e.type == pygame.QUIT or (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE):
+            if e.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            if e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE and show_achievements:
+                show_achievements = False
+                continue
+            if e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
                 pygame.quit()
                 sys.exit()
             key = e.key if e.type == pygame.KEYDOWN else None
             click = e.pos if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 else None
             if game is None:  # boss selector
+                if key == pygame.K_g:
+                    show_achievements = not show_achievements
+                    continue
+                if key == pygame.K_h:
+                    hard_mode = not hard_mode
+                    sound("menu")
+                    continue
+                if show_achievements and key in (pygame.K_t, pygame.K_b, pygame.K_1, pygame.K_2, pygame.K_3,
+                                                  pygame.K_RETURN, pygame.K_SPACE, pygame.K_j):
+                    show_achievements = False
                 pick = None
                 if key == pygame.K_t:
                     game, paused = Tutorial(), False
@@ -1967,7 +2382,12 @@ def main():
                 if pick is not None:
                     sound("menu")
                     choice, game, paused = pick, BOSSES[pick](), False
+                    game.hard_mode = hard_mode
                     set_ambience(game.SOUND_THEME)
+            elif key == pygame.K_g:
+                show_achievements = not show_achievements
+            elif show_achievements:
+                pass  # Achievement journal is modal; ignore gameplay inputs until closed.
             elif key == pygame.K_RETURN and isinstance(game, Tutorial):
                 done = game.step >= len(game.LESSONS)  # finished lessons lead to the Mentor
                 game, paused = (Mentor() if done else None), False
@@ -1980,20 +2400,43 @@ def main():
                 paused = not paused
                 sound("pause")
             elif key == pygame.K_r:
+                old_hard_mode = game.hard_mode
                 game, paused = type(game)(), False
+                game.hard_mode = old_hard_mode
                 set_ambience(game.SOUND_THEME)
                 sound("menu")
             elif key and not game.over and not paused:
                 game.press(key, keys)
         if game is None:
-            draw_menu(canvas, font, big, choice)
+            draw_menu(canvas, font, big, choice, show_achievements, hard_mode)
             screen.blit(canvas, (0, 0))
             pygame.display.flip()
             clock.tick(60)
             continue
-        if not paused:
+        if not paused and not show_achievements:
             game.update(keys)
+        if isinstance(game, Tutorial):
+            PROFILE.data["tutorial_step"] = max(PROFILE.data.get("tutorial_step", 0), game.step)
+        if isinstance(game, Game) and game.over:
+            run_id = id(game)
+            if run_id not in saved_end:
+                PROFILE.finish_run(game)
+                saved_end.add(run_id)
+        if not paused and not game.over:
+            PROFILE.data["total_frames"] += 1
+            PROFILE.data["current_run"] = {
+                "boss": game.NAME,
+                "elapsed_frames": game.fought
+            }
+        if isinstance(game, Game) and game.over:
+            PROFILE.data.pop("current_run", None)
+        save_tick += 1
+        if save_tick >= 300:
+            PROFILE.save()
+            save_tick = 0
         game.draw(canvas, font, big)
+        if show_achievements:
+            draw_achievement_panel(canvas, font)
         if paused:
             veil = pygame.Surface((W, H), pygame.SRCALPHA)
             veil.fill((5, 8, 15, 175))
