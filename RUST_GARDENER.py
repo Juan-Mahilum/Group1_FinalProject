@@ -45,7 +45,7 @@ class SoundBank:
             "boss_step": (125, 70, .12, .20), "boss_hit": (175, 55, .15, .38),
             "player_land": (170, 90, .11, .16), "projectile": (520, 190, .16, .18),
             "projectile_break": (900, 360, .12, .22), "rustle": (640, 280, .22, .13),
-            "heavy_impact": (85, 30, .38, .52),
+            "heavy_impact": (85, 30, .38, .52), "stagger": (260, 70, .62, .42),
             # Environment and UI
             "environment_warning": (310, 210, .42, .24),
             "environment_active": (130, 70, .30, .22),
@@ -145,6 +145,10 @@ ACHIEVEMENTS = {
     "hard_clear": ("Hardy Gardener", "Defeat a boss in Hard Mode."),
     "hard_no_heal": ("Unmended", "Defeat a boss in Hard Mode without healing."),
     "hard_all_bosses": ("Thorns of Steel", "Defeat all three bosses in Hard Mode."),
+    "first_stagger": ("Crack in the Canopy", "Stagger a boss for the first time."),
+    "stagger_chain": ("Relentless Pressure", "Stagger a boss three times in one fight."),
+    "stagger_finisher": ("Opening Strike", "Defeat a boss while it is staggered."),
+    "stagger_collector": ("Break Their Guard", "Stagger all three main bosses."),
 }
 
 class Progress:
@@ -190,6 +194,8 @@ class Progress:
         self.data["total_attempts"] += 1
         if game.bhp <= 0:
             record["wins"] += 1
+            if getattr(game, "stagger_count", 0) > 0:
+                record["stagger_wins"] = record.get("stagger_wins", 0) + 1
             self.data["total_wins"] += 1
             elapsed = game.fought / 60
             if record["best_time"] is None or elapsed < record["best_time"]:
@@ -202,6 +208,11 @@ class Progress:
             if elapsed < 120: self.unlock("swift_gardener")
             if game.damage_taken == 0: self.unlock("untouched")
             if game.phase_reached: self.unlock("phase_breaker")
+            if getattr(game, "stagger_count", 0) >= 1: self.unlock("first_stagger")
+            if getattr(game, "stagger_count", 0) >= 3: self.unlock("stagger_chain")
+            if getattr(game, "killed_while_staggered", False): self.unlock("stagger_finisher")
+            if all(self.data["bosses"].get(b.NAME, {}).get("stagger_wins", 0) > 0 for b in BOSSES):
+                self.unlock("stagger_collector")
             if game.spark_spent == 0: self.unlock("no_spark")
             if game.hp <= 2: self.unlock("low_hp_clear")
             if not game.heal_used: self.unlock("no_healing")
@@ -284,6 +295,19 @@ class Game:
         self.score = 0
         self.damage_taken = 0
         self.phase_reached = False
+        # Boss poise: repeated hits build pressure until a temporary opening appears.
+        self.stagger = 0.0
+        self.stagger_max = 12.5
+        self.stagger_timer = 0
+        self.stagger_lockout = 0
+        self.stagger_decay_tick = 0
+        self.stagger_count = 0
+        self.killed_while_staggered = False
+        # Short, damped recoil impulses make confirmed sword hits feel physical.
+        self.player_recoil = 0.0
+        self.player_recoil_timer = 0
+        self.boss_recoil = 0.0
+        self.boss_recoil_timer = 0
         self.max_spark = 0
         self.intro, self.morph, self.bolts = INTRO, 0, []
         self.layer = self.corpse = None
@@ -388,10 +412,30 @@ class Game:
         if self.hp <= 0:
             self.over = "YOU WILTED"
 
-    def damage_boss(self, dmg):
+    def damage_boss(self, dmg, poise=1.6):
         before = self.bhp
+        was_staggered = self.stagger_timer > 0
         self.score += int(dmg * 10)
         self.bhp -= dmg
+        if was_staggered and self.bhp <= 0:
+            self.killed_while_staggered = True
+        # Heavy abilities apply more poise pressure. Stagger cannot chain immediately.
+        if self.stagger_lockout <= 0 and not was_staggered and self.bhp > 0:
+            self.stagger = min(self.stagger_max, self.stagger + poise)
+            if self.stagger >= self.stagger_max:
+                self.stagger = 0
+                self.stagger_timer = 120  # two-second punish window
+                self.stagger_lockout = 120  # two seconds before poise can break again
+                self.stagger_count += 1
+                self.state, self.timer = "rest", 120
+                self.bvx = self.bvy = 0
+                self.shots.clear()
+                self.roots.clear()
+                self.bolts = []
+                self.shake = 16
+                self.stop = max(self.stop, 7)
+                sound("stagger")
+                self.burst(self.bx, self.by - 55, (125, 225, 255), 34)
         if before > self.bmax / 2 >= self.bhp:  # phase 2 begins
             self.rage, self.queue = 90, list(self.OPENERS)
             self.phase_reached = True
@@ -531,6 +575,12 @@ class Game:
         if move and not self.atk and not self.dash:
             self.face = move
         self.vx = move * 5.2
+        if self.player_recoil_timer > 0:
+            self.vx += self.player_recoil
+            self.player_recoil *= 0.72
+            self.player_recoil_timer -= 1
+        else:
+            self.player_recoil = 0.0
         if self.buffer and self.coyote and not (self.heal or self.art or self.cast or self.dash):
             self.vy, self.jumping = -12.5, True
             self.buffer = self.coyote = 0
@@ -608,7 +658,7 @@ class Game:
             slam_area = box(self.x, self.y + 16, 420, 166)
             self.shatter(slam_area)
             if slam_area.colliderect(boss):
-                self.damage_boss(150)
+                self.damage_boss(150, poise=3.0)
                 self.shake = 20
 
     def check_slash(self):
@@ -617,7 +667,15 @@ class Game:
             self.hit_done = landed = True
             if not self.soul:
                 self.resource_gain(1)  # Soul Slash does not generate spark.
-            self.damage_boss(25 * SOUL_DAMAGE if self.soul else 25)
+            self.damage_boss(25 * SOUL_DAMAGE if self.soul else 25, poise=1.3 if self.soul else 1.0)
+            # Push the boss away from the player and give the attacker a small
+            # opposite recoil. Both impulses decay quickly rather than launching
+            # either character across the arena.
+            push_dir = 1 if self.bx >= self.x else -1
+            self.boss_recoil = push_dir * (6 if self.soul else 4)
+            self.boss_recoil_timer = 6
+            self.player_recoil = -self.face * (12 if self.soul else 8)
+            self.player_recoil_timer = 5
         if self.shatter(hit):
             landed = True
         if landed:
@@ -804,7 +862,7 @@ class Game:
             if s["kind"] == "mine":  # spark burst clears a path
                 self.shatter(area)
             if s["kind"] == "mine" and area.colliderect(box(self.bx, self.by, 70, 96)):
-                self.damage_boss(125)
+                self.damage_boss(125, poise=2.0)
                 gone = True
             elif s["kind"] != "mine" and area.colliderect(me) and not self.inv:
                 self.hurt()
@@ -830,6 +888,20 @@ class Game:
         self.bits = [b for b in self.bits if b[4] > 0]
         self.t += 1
         self.rage = max(0, self.rage - 1)
+        self.stagger_lockout = max(0, self.stagger_lockout - 1)
+        if self.stagger > 0 and not self.stagger_timer and self.stagger_lockout <= 0:
+            self.stagger_decay_tick += 1
+            if self.stagger_decay_tick >= 30:
+                self.stagger = max(0.0, self.stagger - 0.75)
+                self.stagger_decay_tick = 0
+        else:
+            self.stagger_decay_tick = 0
+        if self.stagger_timer:
+            self.stagger_timer -= 1
+            self.bvx = self.bvy = 0
+            self.by = FLOOR if not self.FLIES else self.by
+            if self.stagger_timer == 0:
+                self.state, self.timer = "rest", 45
         if self.intro:
             self.intro -= 1
             if self.intro == INTRO - 100:  # arrival
@@ -892,7 +964,15 @@ class Game:
                 self.squash = -8
             if not self.over:
                 previous_state = self.state
-                self.update_boss()
+                if not self.stagger_timer:
+                    self.update_boss()
+                if self.boss_recoil_timer > 0 and not self.stagger_timer:
+                    self.bx = max(65, min(895, self.bx + self.boss_recoil))
+                    self.boss_recoil *= 0.68
+                    self.boss_recoil_timer -= 1
+                else:
+                    self.boss_recoil = 0.0
+                    self.boss_recoil_timer = 0
                 if self.state == "tell" and previous_state != "tell":
                     sound("warning")
                     if self.move:
@@ -1344,7 +1424,17 @@ class Game:
 
     def draw_enemy_motion_fx(self, s):
         """Shared animated telegraphs and attack motion accents for every boss."""
-        if self.state == "tell" and not self.over:
+        if self.stagger_timer and not self.over:
+            pulse = 0.5 + 0.5 * math.sin(self.t * 0.32)
+            radius = 54 + int(pulse * 8)
+            pygame.draw.ellipse(s, (105, 210, 245),
+                                (self.bx - radius, self.by - 128, radius * 2, 112), 3)
+            for i in range(8):
+                a = self.t * 0.08 + i * math.tau / 8
+                px = self.bx + math.cos(a) * (radius + 8)
+                py = self.by - 72 + math.sin(a) * 38
+                pygame.draw.circle(s, (190, 240, 255), (int(px), int(py)), 3)
+        elif self.state == "tell" and not self.over:
             # Contracting/expanding ground marker makes the danger zone readable.
             total = 28 if self.bhp <= self.bmax / 2 else 42
             progress = 1 - max(0, self.timer) / max(1, total)
@@ -1486,6 +1576,19 @@ class Game:
         if self.soul:
             pygame.draw.rect(s, (39, 27, 58), (23, 81, 164, 4), border_radius=2)
             pygame.draw.rect(s, (183, 130, 255), (23, 81, 164 * self.soul / SOUL_TIME, 4), border_radius=2)
+
+        # Poise meter: fills as attacks pressure the boss, then empties on stagger.
+        poise_rect = pygame.Rect(390, 466, 180, 7)
+        pygame.draw.rect(s, (28, 37, 43), poise_rect, border_radius=4)
+        poise_ratio = 1.0 if self.stagger_timer else self.stagger / self.stagger_max
+        poise_color = (130, 225, 255) if self.stagger_timer else (170, 195, 150)
+        if poise_ratio > 0:
+            pygame.draw.rect(s, poise_color,
+                             (poise_rect.x, poise_rect.y, int(poise_rect.w * poise_ratio), poise_rect.h),
+                             border_radius=4)
+        poise_label = "STAGGERED!" if self.stagger_timer else "POISE"
+        poise_text = pygame.font.Font(None, 16).render(poise_label, True, poise_color)
+        s.blit(poise_text, poise_text.get_rect(center=(W // 2, 459)))
 
         boss_panel = pygame.Rect(270, 485, 420, 39)
         panel(s, boss_panel, fill=(10, 13, 20, 220), edge=(122, 91, 83), radius=8)
@@ -1883,8 +1986,8 @@ def draw_achievement_panel(s, font):
     panel(s, card, fill=(9, 18, 25, 250), edge=(143, 176, 133), radius=16, width=3)
 
     title_font = pygame.font.Font(None, 34)
-    name_font = pygame.font.Font(None, 23)
-    detail_font = pygame.font.Font(None, 18)
+    name_font = pygame.font.Font(None, 20)
+    detail_font = pygame.font.Font(None, 16)
     small_font = pygame.font.Font(None, 19)
 
     heading = title_font.render("ACHIEVEMENT JOURNAL", True, (255, 225, 155))
@@ -1902,9 +2005,9 @@ def draw_achievement_panel(s, font):
     card_width = 258
     col_gap = 17
     start_x = (W - (columns * card_width + (columns - 1) * col_gap)) // 2
-    start_y = 128
-    row_step = 82
-    entry_height = 72
+    start_y = 122
+    row_step = 58
+    entry_height = 52
 
     def wrap_text(text, text_font, max_width):
         words = text.split()
@@ -1937,12 +2040,12 @@ def draw_achievement_panel(s, font):
         status = "UNLOCKED" if is_unlocked else "LOCKED"
         status_color = (155, 230, 175) if is_unlocked else (125, 139, 145)
         name = name_font.render(f"{status}  |  {achievement_title}", True, status_color)
-        s.blit(name, (x + 13, y + 10))
+        s.blit(name, (x + 10, y + 7))
 
         detail_color = (174, 190, 181) if is_unlocked else (112, 126, 130)
-        for line_no, line in enumerate(wrap_text(desc, detail_font, card_width - 24)):
+        for line_no, line in enumerate(wrap_text(desc, detail_font, card_width - 20)):
             detail = detail_font.render(line, True, detail_color)
-            s.blit(detail, (x + 12, y + 39 + line_no * 15))
+            s.blit(detail, (x + 10, y + 31 + line_no * 12))
 
     close = small_font.render("G  /  ESC  TO CLOSE", True, (201, 210, 195))
     s.blit(close, close.get_rect(center=(W // 2, 488)))
@@ -2044,7 +2147,7 @@ class Tutorial(Game):
         self.step = self.wait = self.walked = self.hits = 0
         self.pogo = False
 
-    def damage_boss(self, dmg):  # the dummy never loses health
+    def damage_boss(self, dmg, poise=1.6):  # the dummy never loses health; ignore stagger pressure
         self.stop, self.shake = 2, 2
         sound("boss_hit")
         self.burst(self.bx, self.by - 50, (255, 220, 150), 12)
